@@ -1,0 +1,128 @@
+name: Deploy to DigitalOcean
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    env:
+      DROPLET_HOST: ${{ secrets.DROPLET_HOST }}
+      DROPLET_USER: ${{ secrets.DROPLET_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.DROPLET_SSH_PRIVATE_KEY }}
+      SSH_KNOWN_HOSTS: ${{ secrets.DROPLET_KNOWN_HOSTS }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test -- --runInBand
+
+      - name: Build
+        run: npm run build
+
+      - name: Create release archive
+        run: tar -czf "file-service-${GITHUB_SHA}.tar.gz" dist package.json package-lock.json
+
+      - name: Configure SSH
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$DROPLET_HOST"
+          test -n "$DROPLET_USER"
+          test -n "$SSH_PRIVATE_KEY"
+          test -n "$SSH_KNOWN_HOSTS"
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts"
+
+      - name: Upload release
+        run: |
+          scp \
+            -i "$HOME/.ssh/deploy_key" \
+            -o BatchMode=yes \
+            "file-service-${GITHUB_SHA}.tar.gz" \
+            "${DROPLET_USER}@${DROPLET_HOST}:/tmp/file-service-${GITHUB_SHA}.tar.gz"
+
+      - name: Deploy release
+        shell: bash
+        run: |
+          ssh \
+            -i "$HOME/.ssh/deploy_key" \
+            -o BatchMode=yes \
+            "${DROPLET_USER}@${DROPLET_HOST}" \
+            "bash -s -- '/tmp/file-service-${GITHUB_SHA}.tar.gz'" <<'REMOTE'
+          set -euo pipefail
+
+          release_archive="$1"
+          application_dir="/var/www/file-service"
+
+          test -f "$release_archive"
+          sudo -n true
+          sudo -n -u file-service /usr/bin/test -f "$application_dir/.env"
+          sudo -n -u file-service /usr/bin/test -d "/var/lib/file-service"
+
+          sudo -n -u file-service /usr/bin/rm -rf "$application_dir/dist"
+          cat "$release_archive" | \
+            sudo -n -u file-service /usr/bin/tar -xzf - -C "$application_dir"
+          rm -f "$release_archive"
+
+          sudo -n -u file-service -H /usr/bin/npm \
+            --prefix "$application_dir" \
+            ci --omit=dev
+          sudo -n -u file-service -H /usr/bin/npm \
+            --prefix "$application_dir" \
+            run db:migrate
+
+          if sudo -n -u file-service -H /usr/bin/pm2 describe file-service > /dev/null 2>&1; then
+            sudo -n -u file-service -H /usr/bin/pm2 reload file-service --update-env
+          else
+            sudo -n -u file-service -H /usr/bin/pm2 start "$application_dir/dist/server.js" \
+              --name file-service \
+              --cwd "$application_dir" \
+              --node-args="--enable-source-maps"
+          fi
+
+          sudo -n -u file-service -H /usr/bin/pm2 save
+
+          for attempt in {1..15}; do
+            status="$(curl --silent --output /tmp/file-service-health.json \
+              --write-out '%{http_code}' \
+              http://127.0.0.1:3000/api/uploads/00000000-0000-0000-0000-000000000000 || true)"
+            if [[ "$status" == "404" ]]; then
+              rm -f /tmp/file-service-health.json
+              exit 0
+            fi
+            sleep 2
+          done
+
+          cat /tmp/file-service-health.json >&2 || true
+          rm -f /tmp/file-service-health.json
+          exit 1
+          REMOTE
